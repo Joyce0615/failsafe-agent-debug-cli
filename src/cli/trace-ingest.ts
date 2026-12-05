@@ -54,7 +54,7 @@ export function registerTraceIngestCommand(program: Command): void {
 				return;
 			}
 
-			const { mrtr, subscription, resource, report } = ingestRawEvidence(records);
+			const { mrtr, subscription, resource, task, report } = ingestRawEvidence(records);
 
 			if (opts.render) {
 				process.stdout.write(renderRawEvidenceIngestReport(report));
@@ -64,6 +64,7 @@ export function registerTraceIngestCommand(program: Command): void {
 						mrtr_rounds: mrtr.rounds,
 						subscription_events: subscription.events,
 						resource_operations: resource.operations,
+						task_lifecycle_events: task.events,
 						report,
 					},
 					outOpts,

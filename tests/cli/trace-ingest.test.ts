@@ -112,4 +112,28 @@ describe("trace ingest", () => {
 		const json = JSON.parse(stdout);
 		expect(json.resource_operations[0].id).toBe("a-very-specific-raw-id");
 	});
+
+	test("converts a raw MCP Task span record and reports it in task_lifecycle_events", async () => {
+		const recordsFile = join(workDir, "records-task.json");
+		writeFileSync(
+			recordsFile,
+			JSON.stringify([
+				{
+					id: "span-task",
+					sequence: 1,
+					attributes: {
+						"mcp.task.id": "task-1",
+						"mcp.task.event_kind": "task_created",
+						"mcp.task.status": "working",
+					},
+				},
+			]),
+		);
+		const { exitCode, stdout } = await run(["trace", "ingest", "--records", recordsFile]);
+		expect(exitCode).toBe(0);
+		const json = JSON.parse(stdout);
+		expect(json.task_lifecycle_events).toHaveLength(1);
+		expect(json.task_lifecycle_events[0].task_id).toBe("task-1");
+		expect(json.report.task_lifecycle_events_converted).toBe(1);
+	});
 });

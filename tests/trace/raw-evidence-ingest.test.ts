@@ -11,6 +11,7 @@ import {
 	convertToMrtrRounds,
 	convertToResourceOperations,
 	convertToSubscriptionEvents,
+	convertToTaskLifecycleEvents,
 	fromGenAiSourceSpan,
 	ingestRawEvidence,
 	renderRawEvidenceIngestReport,
@@ -463,6 +464,133 @@ describe("convertToResourceOperations", () => {
 	});
 });
 
+describe("convertToTaskLifecycleEvents", () => {
+	test("converts a well-formed task_created record", () => {
+		const records: RawEvidenceRecord[] = [
+			{
+				id: "span-1",
+				sequence: 1,
+				attributes: {
+					"mcp.task.id": "task-1",
+					"mcp.task.event_kind": "task_created",
+					"mcp.task.status": "working",
+					"mcp.task.ttl_ms": 5000,
+					"mcp.task.observed_at_ms": 100,
+				},
+			},
+		];
+		const { events, skipped } = convertToTaskLifecycleEvents(records);
+		expect(skipped).toHaveLength(0);
+		expect(events[0]).toMatchObject({
+			task_id: "task-1",
+			kind: "task_created",
+			status: "working",
+			ttl_ms: 5000,
+			observed_at_ms: 100,
+			sequence: 1,
+		});
+	});
+
+	test("field-level evidence names the exact raw record and attribute key", () => {
+		const records: RawEvidenceRecord[] = [
+			{
+				id: "span-7",
+				sequence: 1,
+				attributes: { "mcp.task.id": "task-9", "mcp.task.event_kind": "cancel_requested" },
+			},
+		];
+		const { events } = convertToTaskLifecycleEvents(records);
+		const taskIdEvidence = events[0].evidence.find((e) => e.field === "task_id");
+		expect(taskIdEvidence?.source_record_id).toBe("span-7");
+		expect(taskIdEvidence?.source_key).toBe("mcp.task.id");
+		expect(taskIdEvidence?.value).toBe("task-9");
+	});
+
+	test("a null ttl_ms is preserved as null, never coerced to undefined or 0", () => {
+		const records: RawEvidenceRecord[] = [
+			{
+				id: "span-null-ttl",
+				sequence: 1,
+				attributes: {
+					"mcp.task.id": "task-1",
+					"mcp.task.event_kind": "task_created",
+					"mcp.task.ttl_ms": null,
+				},
+			},
+		];
+		const { events } = convertToTaskLifecycleEvents(records);
+		expect(events[0].ttl_ms).toBeNull();
+	});
+
+	test("skips a record with no task_id, naming the gap instead of guessing", () => {
+		const records: RawEvidenceRecord[] = [
+			{ id: "span-2", sequence: 1, attributes: { "mcp.task.event_kind": "task_created" } },
+		];
+		const { events, skipped } = convertToTaskLifecycleEvents(records);
+		expect(events).toHaveLength(0);
+		expect(skipped[0].target).toBe("task_lifecycle_event");
+		expect(skipped[0].reason).toContain("task_id");
+	});
+
+	test("skips a record whose task_event_kind is not a recognized MCP Tasks event kind", () => {
+		const records: RawEvidenceRecord[] = [
+			{
+				id: "span-3",
+				sequence: 1,
+				attributes: { "mcp.task.id": "task-1", "mcp.task.event_kind": "tasks/subscribe" },
+			},
+		];
+		const { events, skipped } = convertToTaskLifecycleEvents(records);
+		expect(events).toHaveLength(0);
+		expect(skipped[0].reason).toContain("not a recognized MCP Tasks event kind");
+	});
+
+	test("an unrecognized status attribute is simply omitted, not fabricated", () => {
+		const records: RawEvidenceRecord[] = [
+			{
+				id: "span-4",
+				sequence: 1,
+				attributes: {
+					"mcp.task.id": "task-1",
+					"mcp.task.event_kind": "get_polled",
+					"mcp.task.status": "bogus",
+				},
+			},
+		];
+		const { events } = convertToTaskLifecycleEvents(records);
+		expect(events[0].status).toBeUndefined();
+	});
+
+	test("output feeds directly into item 62's diagnoseTaskLifecycleExchange", async () => {
+		const { diagnoseTaskLifecycleExchange } = await import(
+			"../../src/diagnosis/mcp-task-lifecycle.js"
+		);
+		const records: RawEvidenceRecord[] = [
+			{
+				id: "span-created",
+				sequence: 1,
+				attributes: {
+					"mcp.task.id": "task-1",
+					"mcp.task.event_kind": "task_created",
+					"mcp.task.status": "working",
+				},
+			},
+			{
+				id: "span-polled",
+				sequence: 2,
+				attributes: {
+					"mcp.task.id": "task-1",
+					"mcp.task.event_kind": "get_polled",
+					"mcp.task.status": "completed",
+				},
+			},
+		];
+		const { events } = convertToTaskLifecycleEvents(records);
+		const report = diagnoseTaskLifecycleExchange(events);
+		expect(report.first_violation?.kind).toBe("sdk_update_loss");
+	});
+});
+
 describe("resolveGenAiFieldEvidence", () => {
 	test("resolves a GenAI canonical field with the same evidence shape", () => {
 		const record: RawEvidenceRecord = {
@@ -528,7 +656,8 @@ describe("ingestRawEvidence", () => {
 		expect(report.mrtr_rounds_converted).toBe(0);
 		expect(report.subscription_events_converted).toBe(0);
 		expect(report.resource_operations_converted).toBe(0);
-		expect(report.skipped).toHaveLength(3);
+		expect(report.task_lifecycle_events_converted).toBe(0);
+		expect(report.skipped).toHaveLength(4);
 	});
 
 	test("total_records reflects the input batch size regardless of conversion outcome", () => {
@@ -566,6 +695,9 @@ describe("renderRawEvidenceIngestReport", () => {
 					"failsafe.resource.operation_kind": "read",
 					"failsafe.resource.actor_id": "actor-a",
 					"failsafe.resource.version": 1,
+					"mcp.task.id": "task-1",
+					"mcp.task.event_kind": "task_created",
+					"mcp.task.status": "working",
 				},
 			},
 		];

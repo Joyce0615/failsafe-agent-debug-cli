@@ -3,6 +3,9 @@
  * module-header numbering: item 126, confirmed next-free via
  * `grep -rohE "item [0-9]+" src --include="*.ts" | sort -t' ' -k2 -n -u | tail`,
  * highest prior being item 125 from item 60's `evidence-sufficiency.ts`).
+ * Extended by item 62 (`convertToTaskLifecycleEvents`) to also convert
+ * into `diagnosis/mcp-task-lifecycle.ts`'s `TaskLifecycleEvent[]`, the
+ * fourth target alongside MRTR/subscription/resource-operation.
  *
  * Items 51–53 each built a diagnoser — `mrtr.ts`'s `diagnoseMrtrExchange`,
  * `mcp-subscription.ts`'s `diagnoseSubscriptionExchange`,
@@ -16,8 +19,9 @@
  * `gen_ai.*`/`mcp.*` attributes, per `trace/genai-normalize.ts`'s item 57
  * alias ladder and `telemetry/mcp-conventions.ts`'s item 11 span shape)
  * and raw span/notification events. Without a module that converts THOSE
- * into the diagnosers' own input types, items 51–53 can only ever be
- * exercised against hand-built fixtures, never a real trace.
+ * into the diagnosers' own input types, items 51–53 (and now item 62's
+ * `mcp-task-lifecycle.ts`) can only ever be exercised against hand-built
+ * fixtures, never a real trace.
  *
  * `grep -rln "GenAiSourceSpan\|NormalizedSpan" src --include="*.ts"`
  * before this module matched only `trace/normalize.ts` (backend-shape
@@ -82,7 +86,7 @@ export type FieldEvidence = {
 
 export type SkippedRecord = {
 	record_id: string;
-	target: "mrtr_round" | "subscription_event" | "resource_operation";
+	target: "mrtr_round" | "subscription_event" | "resource_operation" | "task_lifecycle_event";
 	reason: string;
 };
 
@@ -117,6 +121,11 @@ export const MCP_RAW_ATTRIBUTE_KEYS = {
 	version: ["failsafe.resource.version"],
 	based_on_version: ["failsafe.resource.based_on_version"],
 	group_id: ["failsafe.resource.group_id"],
+	task_id: ["mcp.task.id", "taskId"],
+	task_event_kind: ["mcp.task.event_kind"],
+	task_status: ["mcp.task.status", "status"],
+	task_ttl_ms: ["mcp.task.ttl_ms", "ttl"],
+	task_observed_at_ms: ["mcp.task.observed_at_ms"],
 } as const;
 
 function readRaw(attrs: Record<string, unknown>, keys: readonly string[]): unknown {
@@ -501,6 +510,120 @@ export function convertToResourceOperations(
 	return { operations, skipped };
 }
 
+export type TaskLifecycleEventConversion = {
+	task_id: string;
+	sequence: number;
+	kind: "task_created" | "status_notified" | "get_polled" | "cancel_requested" | "result_retrieved";
+	status?: "working" | "input_required" | "completed" | "failed" | "cancelled";
+	observed_at_ms?: number;
+	ttl_ms?: number | null;
+	evidence: FieldEvidence[];
+};
+
+export type TaskLifecycleConversionResult = {
+	events: TaskLifecycleEventConversion[];
+	skipped: SkippedRecord[];
+};
+
+const TASK_EVENT_KIND_SET = new Set([
+	"task_created",
+	"status_notified",
+	"get_polled",
+	"cancel_requested",
+	"result_retrieved",
+]);
+
+const TASK_STATUS_SET = new Set(["working", "input_required", "completed", "failed", "cancelled"]);
+
+/**
+ * Convert raw records into item 62's `TaskLifecycleEvent[]` input shape
+ * (`diagnosis/mcp-task-lifecycle.ts`). A record with no `task_id` or no
+ * `task_event_kind` resolving to a recognized MCP Tasks event kind is
+ * named in `skipped`. `status`/`observed_at_ms`/`ttl_ms` are read only
+ * when present — their absence is never defaulted, since
+ * `mcp-task-lifecycle.ts` treats a missing ttl/timestamp as an evidence
+ * gap (`ttl_uncertain_tasks`), not a zero or an unlimited ttl assumed by
+ * this layer.
+ */
+export function convertToTaskLifecycleEvents(
+	records: RawEvidenceRecord[],
+): TaskLifecycleConversionResult {
+	const events: TaskLifecycleEventConversion[] = [];
+	const skipped: SkippedRecord[] = [];
+
+	for (const record of records) {
+		const attrs = record.attributes;
+		const taskId = readString(attrs, MCP_RAW_ATTRIBUTE_KEYS.task_id);
+		if (taskId === undefined) {
+			skipped.push({
+				record_id: record.id,
+				target: "task_lifecycle_event",
+				reason: "no task_id attribute present",
+			});
+			continue;
+		}
+		const rawKind = readString(attrs, MCP_RAW_ATTRIBUTE_KEYS.task_event_kind);
+		if (rawKind === undefined || !TASK_EVENT_KIND_SET.has(rawKind)) {
+			skipped.push({
+				record_id: record.id,
+				target: "task_lifecycle_event",
+				reason: `task_event_kind attribute is ${rawKind === undefined ? "absent" : `'${rawKind}', not a recognized MCP Tasks event kind`}`,
+			});
+			continue;
+		}
+
+		const evidence: FieldEvidence[] = [
+			{
+				field: "task_id",
+				source_record_id: record.id,
+				source_key: sourceKeyUsed(attrs, MCP_RAW_ATTRIBUTE_KEYS.task_id) as string,
+				value: taskId,
+			},
+			{
+				field: "kind",
+				source_record_id: record.id,
+				source_key: sourceKeyUsed(attrs, MCP_RAW_ATTRIBUTE_KEYS.task_event_kind) as string,
+				value: rawKind,
+			},
+		];
+
+		const rawStatus = readString(attrs, MCP_RAW_ATTRIBUTE_KEYS.task_status);
+		const status =
+			rawStatus !== undefined && TASK_STATUS_SET.has(rawStatus) ? rawStatus : undefined;
+		if (status !== undefined) {
+			evidence.push({
+				field: "status",
+				source_record_id: record.id,
+				source_key: sourceKeyUsed(attrs, MCP_RAW_ATTRIBUTE_KEYS.task_status) as string,
+				value: status,
+			});
+		}
+		const observedAtMs = readNumber(attrs, MCP_RAW_ATTRIBUTE_KEYS.task_observed_at_ms);
+		if (observedAtMs !== undefined) {
+			evidence.push({
+				field: "observed_at_ms",
+				source_record_id: record.id,
+				source_key: sourceKeyUsed(attrs, MCP_RAW_ATTRIBUTE_KEYS.task_observed_at_ms) as string,
+				value: observedAtMs,
+			});
+		}
+		const rawTtl = readRaw(attrs, MCP_RAW_ATTRIBUTE_KEYS.task_ttl_ms);
+		const ttlMs = rawTtl === null ? null : readNumber(attrs, MCP_RAW_ATTRIBUTE_KEYS.task_ttl_ms);
+
+		events.push({
+			task_id: taskId,
+			sequence: record.sequence,
+			kind: rawKind as TaskLifecycleEventConversion["kind"],
+			...(status !== undefined ? { status: status as TaskLifecycleEventConversion["status"] } : {}),
+			...(observedAtMs !== undefined ? { observed_at_ms: observedAtMs } : {}),
+			...(ttlMs !== undefined ? { ttl_ms: ttlMs } : {}),
+			evidence,
+		});
+	}
+
+	return { events, skipped };
+}
+
 /**
  * Resolve the GenAI canonical fields (item 57's `resolveField`/
  * `ATTRIBUTE_ALIASES`, unmodified) for one raw record, returning the
@@ -533,6 +656,7 @@ export type RawEvidenceIngestReport = {
 	mrtr_rounds_converted: number;
 	subscription_events_converted: number;
 	resource_operations_converted: number;
+	task_lifecycle_events_converted: number;
 	skipped: SkippedRecord[];
 };
 
@@ -547,22 +671,26 @@ export function ingestRawEvidence(records: RawEvidenceRecord[]): {
 	mrtr: MrtrConversionResult;
 	subscription: SubscriptionConversionResult;
 	resource: ResourceOperationConversionResult;
+	task: TaskLifecycleConversionResult;
 	report: RawEvidenceIngestReport;
 } {
 	const mrtr = convertToMrtrRounds(records);
 	const subscription = convertToSubscriptionEvents(records);
 	const resource = convertToResourceOperations(records);
+	const task = convertToTaskLifecycleEvents(records);
 
 	return {
 		mrtr,
 		subscription,
 		resource,
+		task,
 		report: {
 			total_records: records.length,
 			mrtr_rounds_converted: mrtr.rounds.length,
 			subscription_events_converted: subscription.events.length,
 			resource_operations_converted: resource.operations.length,
-			skipped: [...mrtr.skipped, ...subscription.skipped, ...resource.skipped],
+			task_lifecycle_events_converted: task.events.length,
+			skipped: [...mrtr.skipped, ...subscription.skipped, ...resource.skipped, ...task.skipped],
 		},
 	};
 }
@@ -574,6 +702,7 @@ export function renderRawEvidenceIngestReport(report: RawEvidenceIngestReport): 
 	lines.push(`MRTR rounds converted: ${report.mrtr_rounds_converted}`);
 	lines.push(`Subscription events converted: ${report.subscription_events_converted}`);
 	lines.push(`Resource operations converted: ${report.resource_operations_converted}`);
+	lines.push(`Task lifecycle events converted: ${report.task_lifecycle_events_converted}`);
 	lines.push("");
 	if (report.skipped.length === 0) {
 		lines.push("No records skipped.");
