@@ -5,7 +5,10 @@
  * highest prior being item 125 from item 60's `evidence-sufficiency.ts`).
  * Extended by item 62 (`convertToTaskLifecycleEvents`) to also convert
  * into `diagnosis/mcp-task-lifecycle.ts`'s `TaskLifecycleEvent[]`, the
- * fourth target alongside MRTR/subscription/resource-operation.
+ * fourth target alongside MRTR/subscription/resource-operation, and by
+ * item 63 (`convertToBindingObservations`) to convert raw A2A span/event
+ * records into `diagnosis/a2a-binding-drift.ts`'s `BindingObservation[]`,
+ * the fifth target.
  *
  * Items 51–53 each built a diagnoser — `mrtr.ts`'s `diagnoseMrtrExchange`,
  * `mcp-subscription.ts`'s `diagnoseSubscriptionExchange`,
@@ -72,6 +75,12 @@
  * adapters or a live OTel collector export); this module never fetches a
  * trace itself.
  */
+import {
+	A2A_BINDINGS,
+	type A2aBinding,
+	BINDING_DRIFT_DIMENSIONS,
+	type BindingDriftDimension,
+} from "../diagnosis/a2a-binding-drift.js";
 import { type CanonicalField, type GenAiSourceSpan, resolveField } from "./genai-normalize.js";
 
 /** A pointer from one converted field back to the exact raw record/attribute that supplied it. */
@@ -86,7 +95,12 @@ export type FieldEvidence = {
 
 export type SkippedRecord = {
 	record_id: string;
-	target: "mrtr_round" | "subscription_event" | "resource_operation" | "task_lifecycle_event";
+	target:
+		| "mrtr_round"
+		| "subscription_event"
+		| "resource_operation"
+		| "task_lifecycle_event"
+		| "binding_observation";
 	reason: string;
 };
 
@@ -126,6 +140,13 @@ export const MCP_RAW_ATTRIBUTE_KEYS = {
 	task_status: ["mcp.task.status", "status"],
 	task_ttl_ms: ["mcp.task.ttl_ms", "ttl"],
 	task_observed_at_ms: ["mcp.task.observed_at_ms"],
+	a2a_operation_id: ["a2a.operation.id"],
+	a2a_binding: ["a2a.protocol_binding", "a2a.binding"],
+	a2a_dimension: ["a2a.drift.dimension"],
+	a2a_observed_value: ["a2a.observed_value"],
+	a2a_error_type: ["a2a.error.type"],
+	a2a_error_code: ["a2a.error.code"],
+	a2a_observed_timestamp_ms: ["a2a.observed_timestamp_ms"],
 } as const;
 
 function readRaw(attrs: Record<string, unknown>, keys: readonly string[]): unknown {
@@ -624,6 +645,162 @@ export function convertToTaskLifecycleEvents(
 	return { events, skipped };
 }
 
+export type BindingObservationConversion = {
+	operation_id: string;
+	binding: A2aBinding;
+	dimension: BindingDriftDimension;
+	observed_value: string;
+	observed_error_code?: string;
+	a2a_error_type?: string;
+	observed_timestamp_ms?: number;
+	sequence: number;
+	evidence: FieldEvidence[];
+};
+
+export type BindingObservationConversionResult = {
+	observations: BindingObservationConversion[];
+	skipped: SkippedRecord[];
+};
+
+/**
+ * Normalize an A2A `protocolBinding` as written by the A2A v1.0 spec's own
+ * AgentCard (`JSONRPC`, `GRPC`, `HTTP+JSON`) -- or already in this
+ * project's canonical hyphenated form -- into an `A2aBinding`. Anything
+ * else (including a custom-binding URI per spec Section 5.8) returns
+ * `undefined`; it is not one of the three standard bindings Section 5.3
+ * maps, so it is skipped rather than force-fitted.
+ */
+function normalizeA2aBinding(raw: string): A2aBinding | undefined {
+	const key = raw.trim().toLowerCase().replace(/[_\s]/g, "");
+	if (key === "jsonrpc" || key === "json-rpc") return "json-rpc";
+	if (key === "grpc") return "grpc";
+	if (key === "http+json" || key === "http-json" || key === "httpjson" || key === "rest") {
+		return "http-json";
+	}
+	return undefined;
+}
+
+const BINDING_SET: ReadonlySet<string> = new Set(A2A_BINDINGS);
+const DIMENSION_SET: ReadonlySet<string> = new Set(BINDING_DRIFT_DIMENSIONS);
+
+/**
+ * Convert raw A2A span/event records into item 63's `BindingObservation[]`
+ * (`diagnosis/a2a-binding-drift.ts`). The pairing key (`a2a.operation.id`),
+ * the binding, and the dimension are all REQUIRED and never guessed -- a
+ * record missing any of them cannot be paired with its counterpart on
+ * another binding, so it is named in `skipped`. `observed_value` is also
+ * required, except for `error_mapping` where the declared error type
+ * itself is an acceptable value. Error code / error type / timestamp are
+ * carried only when present.
+ */
+export function convertToBindingObservations(
+	records: RawEvidenceRecord[],
+): BindingObservationConversionResult {
+	const observations: BindingObservationConversion[] = [];
+	const skipped: SkippedRecord[] = [];
+
+	for (const record of records) {
+		const attrs = record.attributes;
+		const skip = (reason: string) =>
+			skipped.push({ record_id: record.id, target: "binding_observation", reason });
+
+		const operationId = readString(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_operation_id);
+		if (operationId === undefined) {
+			skip("no a2a.operation.id attribute present");
+			continue;
+		}
+		const rawBinding = readString(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_binding);
+		if (rawBinding === undefined) {
+			skip("no a2a.protocol_binding attribute present");
+			continue;
+		}
+		const binding = normalizeA2aBinding(rawBinding);
+		if (binding === undefined || !BINDING_SET.has(binding)) {
+			skip(`a2a.protocol_binding '${rawBinding}' is not one of JSONRPC, GRPC, HTTP+JSON`);
+			continue;
+		}
+		const rawDimension = readString(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_dimension);
+		if (rawDimension === undefined || !DIMENSION_SET.has(rawDimension)) {
+			skip(
+				`a2a.drift.dimension is ${rawDimension === undefined ? "absent" : `'${rawDimension}', not a recognized binding-drift dimension`}`,
+			);
+			continue;
+		}
+		const dimension = rawDimension as BindingDriftDimension;
+		const errorType = readString(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_error_type);
+		const rawValue = readString(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_observed_value);
+		const observedValue = rawValue ?? (dimension === "error_mapping" ? errorType : undefined);
+		if (observedValue === undefined) {
+			skip("no a2a.observed_value attribute present");
+			continue;
+		}
+
+		const evidence: FieldEvidence[] = [
+			{
+				field: "operation_id",
+				source_record_id: record.id,
+				source_key: sourceKeyUsed(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_operation_id) as string,
+				value: operationId,
+			},
+			{
+				field: "binding",
+				source_record_id: record.id,
+				source_key: sourceKeyUsed(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_binding) as string,
+				value: rawBinding,
+			},
+			{
+				field: "dimension",
+				source_record_id: record.id,
+				source_key: sourceKeyUsed(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_dimension) as string,
+				value: dimension,
+			},
+			{
+				field: "observed_value",
+				source_record_id: record.id,
+				source_key:
+					sourceKeyUsed(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_observed_value) ??
+					(sourceKeyUsed(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_error_type) as string),
+				value: observedValue,
+			},
+		];
+		const errorCode = readString(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_error_code);
+		if (errorCode !== undefined) {
+			evidence.push({
+				field: "observed_error_code",
+				source_record_id: record.id,
+				source_key: sourceKeyUsed(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_error_code) as string,
+				value: errorCode,
+			});
+		}
+		const tsMs = readNumber(attrs, MCP_RAW_ATTRIBUTE_KEYS.a2a_observed_timestamp_ms);
+		if (tsMs !== undefined) {
+			evidence.push({
+				field: "observed_timestamp_ms",
+				source_record_id: record.id,
+				source_key: sourceKeyUsed(
+					attrs,
+					MCP_RAW_ATTRIBUTE_KEYS.a2a_observed_timestamp_ms,
+				) as string,
+				value: tsMs,
+			});
+		}
+
+		observations.push({
+			operation_id: operationId,
+			binding,
+			dimension,
+			observed_value: observedValue,
+			...(errorCode !== undefined ? { observed_error_code: errorCode } : {}),
+			...(errorType !== undefined ? { a2a_error_type: errorType } : {}),
+			...(tsMs !== undefined ? { observed_timestamp_ms: tsMs } : {}),
+			sequence: record.sequence,
+			evidence,
+		});
+	}
+
+	return { observations, skipped };
+}
+
 /**
  * Resolve the GenAI canonical fields (item 57's `resolveField`/
  * `ATTRIBUTE_ALIASES`, unmodified) for one raw record, returning the
@@ -657,6 +834,7 @@ export type RawEvidenceIngestReport = {
 	subscription_events_converted: number;
 	resource_operations_converted: number;
 	task_lifecycle_events_converted: number;
+	binding_observations_converted: number;
 	skipped: SkippedRecord[];
 };
 
@@ -672,25 +850,35 @@ export function ingestRawEvidence(records: RawEvidenceRecord[]): {
 	subscription: SubscriptionConversionResult;
 	resource: ResourceOperationConversionResult;
 	task: TaskLifecycleConversionResult;
+	binding: BindingObservationConversionResult;
 	report: RawEvidenceIngestReport;
 } {
 	const mrtr = convertToMrtrRounds(records);
 	const subscription = convertToSubscriptionEvents(records);
 	const resource = convertToResourceOperations(records);
 	const task = convertToTaskLifecycleEvents(records);
+	const binding = convertToBindingObservations(records);
 
 	return {
 		mrtr,
 		subscription,
 		resource,
 		task,
+		binding,
 		report: {
 			total_records: records.length,
 			mrtr_rounds_converted: mrtr.rounds.length,
 			subscription_events_converted: subscription.events.length,
 			resource_operations_converted: resource.operations.length,
 			task_lifecycle_events_converted: task.events.length,
-			skipped: [...mrtr.skipped, ...subscription.skipped, ...resource.skipped, ...task.skipped],
+			binding_observations_converted: binding.observations.length,
+			skipped: [
+				...mrtr.skipped,
+				...subscription.skipped,
+				...resource.skipped,
+				...task.skipped,
+				...binding.skipped,
+			],
 		},
 	};
 }
@@ -703,6 +891,7 @@ export function renderRawEvidenceIngestReport(report: RawEvidenceIngestReport): 
 	lines.push(`Subscription events converted: ${report.subscription_events_converted}`);
 	lines.push(`Resource operations converted: ${report.resource_operations_converted}`);
 	lines.push(`Task lifecycle events converted: ${report.task_lifecycle_events_converted}`);
+	lines.push(`A2A binding observations converted: ${report.binding_observations_converted}`);
 	lines.push("");
 	if (report.skipped.length === 0) {
 		lines.push("No records skipped.");

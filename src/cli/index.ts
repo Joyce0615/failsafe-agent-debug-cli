@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { Command } from "commander";
 import { isTelemetryEnabled, shutdownTelemetry } from "../telemetry/otel.js";
+import { registerA2aBindingDriftCommand } from "./a2a-binding-drift.js";
 import { registerActionsCommand } from "./actions.js";
 import { registerAdvisoriesCommand } from "./advisories.js";
 import { registerApplyCommand } from "./apply.js";
@@ -138,6 +139,7 @@ registerOAuthMisbindingCommand(program);
 registerMrtrCommand(program);
 registerMcpSubscriptionCommand(program);
 registerMcpTaskLifecycleCommand(program);
+registerA2aBindingDriftCommand(program);
 registerTrustedStateContaminationCommand(program);
 registerLatentFaultCommand(program);
 registerWorkflowExecutorAttributionCommand(program);

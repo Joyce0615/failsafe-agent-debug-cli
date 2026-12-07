@@ -8,6 +8,8 @@
  * this command runs the SAME `ingestRawEvidence` conversion path that
  * feeds items 51/52/53's own diagnosers, and reports exactly what
  * converted into what and what was skipped for lack of evidence.
+ * Extended by item 62 (task lifecycle events) and item 63 (A2A binding
+ * observations, feeding `a2a-binding-drift diagnose`).
  */
 import { readFileSync } from "node:fs";
 import type { Command } from "commander";
@@ -54,7 +56,7 @@ export function registerTraceIngestCommand(program: Command): void {
 				return;
 			}
 
-			const { mrtr, subscription, resource, task, report } = ingestRawEvidence(records);
+			const { mrtr, subscription, resource, task, binding, report } = ingestRawEvidence(records);
 
 			if (opts.render) {
 				process.stdout.write(renderRawEvidenceIngestReport(report));
@@ -65,6 +67,7 @@ export function registerTraceIngestCommand(program: Command): void {
 						subscription_events: subscription.events,
 						resource_operations: resource.operations,
 						task_lifecycle_events: task.events,
+						binding_observations: binding.observations,
 						report,
 					},
 					outOpts,

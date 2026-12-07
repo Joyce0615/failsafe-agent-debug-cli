@@ -8,6 +8,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	type RawEvidenceRecord,
+	convertToBindingObservations,
 	convertToMrtrRounds,
 	convertToResourceOperations,
 	convertToSubscriptionEvents,
@@ -591,6 +592,100 @@ describe("convertToTaskLifecycleEvents", () => {
 	});
 });
 
+describe("convertToBindingObservations", () => {
+	const base = {
+		"a2a.operation.id": "op-1",
+		"a2a.protocol_binding": "JSONRPC",
+		"a2a.drift.dimension": "task_state",
+		"a2a.observed_value": "TASK_STATE_COMPLETED",
+	};
+
+	test("converts a well-formed record and normalizes the spec's AgentCard binding names", () => {
+		const records: RawEvidenceRecord[] = [
+			{ id: "s1", sequence: 1, attributes: base },
+			{ id: "s2", sequence: 2, attributes: { ...base, "a2a.protocol_binding": "GRPC" } },
+			{ id: "s3", sequence: 3, attributes: { ...base, "a2a.protocol_binding": "HTTP+JSON" } },
+		];
+		const { observations, skipped } = convertToBindingObservations(records);
+		expect(skipped).toHaveLength(0);
+		expect(observations.map((o) => o.binding)).toEqual(["json-rpc", "grpc", "http-json"]);
+		expect(observations[0].operation_id).toBe("op-1");
+		expect(observations[0].dimension).toBe("task_state");
+	});
+
+	test("field-level evidence names the exact raw record and attribute key", () => {
+		const { observations } = convertToBindingObservations([
+			{ id: "span-9", sequence: 1, attributes: base },
+		]);
+		const ev = observations[0].evidence.find((e) => e.field === "operation_id");
+		expect(ev?.source_record_id).toBe("span-9");
+		expect(ev?.source_key).toBe("a2a.operation.id");
+	});
+
+	test("error_mapping accepts the declared error type as its value and carries code and type", () => {
+		const { observations, skipped } = convertToBindingObservations([
+			{
+				id: "e1",
+				sequence: 1,
+				attributes: {
+					"a2a.operation.id": "op-1",
+					"a2a.protocol_binding": "GRPC",
+					"a2a.drift.dimension": "error_mapping",
+					"a2a.error.type": "TaskNotFoundError",
+					"a2a.error.code": "NOT_FOUND",
+				},
+			},
+		]);
+		expect(skipped).toHaveLength(0);
+		expect(observations[0].a2a_error_type).toBe("TaskNotFoundError");
+		expect(observations[0].observed_error_code).toBe("NOT_FOUND");
+		expect(observations[0].observed_value).toBe("TaskNotFoundError");
+	});
+
+	test("skips a record with no operation id, binding, dimension, or value, naming the gap", () => {
+		const { observations, skipped } = convertToBindingObservations([
+			{ id: "a", sequence: 1, attributes: { ...base, "a2a.operation.id": undefined } },
+			{ id: "b", sequence: 2, attributes: { ...base, "a2a.protocol_binding": undefined } },
+			{ id: "c", sequence: 3, attributes: { ...base, "a2a.drift.dimension": undefined } },
+			{ id: "d", sequence: 4, attributes: { ...base, "a2a.observed_value": undefined } },
+		]);
+		expect(observations).toHaveLength(0);
+		expect(skipped.map((s) => s.record_id)).toEqual(["a", "b", "c", "d"]);
+		expect(skipped.every((s) => s.target === "binding_observation")).toBe(true);
+	});
+
+	test("skips a custom-binding URI and an unknown dimension rather than force-fitting them", () => {
+		const { observations, skipped } = convertToBindingObservations([
+			{
+				id: "x",
+				sequence: 1,
+				attributes: {
+					...base,
+					"a2a.protocol_binding": "https://example.com/bindings/websocket/v1",
+				},
+			},
+			{ id: "y", sequence: 2, attributes: { ...base, "a2a.drift.dimension": "vibes" } },
+		]);
+		expect(observations).toHaveLength(0);
+		expect(skipped[0].reason).toContain("not one of JSONRPC, GRPC, HTTP+JSON");
+		expect(skipped[1].reason).toContain("not a recognized binding-drift dimension");
+	});
+
+	test("output feeds directly into item 63's diagnoseBindingDrift", async () => {
+		const { diagnoseBindingDrift } = await import("../../src/diagnosis/a2a-binding-drift.js");
+		const { observations } = convertToBindingObservations([
+			{
+				id: "s1",
+				sequence: 1,
+				attributes: { ...base, "a2a.observed_value": "TASK_STATE_WORKING" },
+			},
+			{ id: "s2", sequence: 2, attributes: { ...base, "a2a.protocol_binding": "GRPC" } },
+		]);
+		const [report] = diagnoseBindingDrift(observations);
+		expect(report.findings[0].kind).toBe("task_state_mismatch");
+	});
+});
+
 describe("resolveGenAiFieldEvidence", () => {
 	test("resolves a GenAI canonical field with the same evidence shape", () => {
 		const record: RawEvidenceRecord = {
@@ -657,7 +752,8 @@ describe("ingestRawEvidence", () => {
 		expect(report.subscription_events_converted).toBe(0);
 		expect(report.resource_operations_converted).toBe(0);
 		expect(report.task_lifecycle_events_converted).toBe(0);
-		expect(report.skipped).toHaveLength(4);
+		expect(report.binding_observations_converted).toBe(0);
+		expect(report.skipped).toHaveLength(5);
 	});
 
 	test("total_records reflects the input batch size regardless of conversion outcome", () => {
@@ -698,6 +794,10 @@ describe("renderRawEvidenceIngestReport", () => {
 					"mcp.task.id": "task-1",
 					"mcp.task.event_kind": "task_created",
 					"mcp.task.status": "working",
+					"a2a.operation.id": "op-1",
+					"a2a.protocol_binding": "JSONRPC",
+					"a2a.drift.dimension": "task_state",
+					"a2a.observed_value": "TASK_STATE_WORKING",
 				},
 			},
 		];
